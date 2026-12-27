@@ -3,9 +3,11 @@ export interface NodeInputs {
   arch: string;
   auth?: string;
   checkLatest: boolean;
+  allowAlpha: boolean;
   stable: boolean;
   mirror: string;
   mirrorToken: string;
+  forceMirror?: boolean;
 }
 
 export interface INodeVersionInfo {
@@ -18,4 +20,5 @@ export interface INodeVersionInfo {
 export interface INodeVersion {
   version: string;
   files: string[];
+  lts?: string | false;
 }

@@ -1,7 +1,9 @@
+import path from 'node:path';
+
 import * as core from '@actions/core';
-import * as tc from '@actions/tool-cache';
-import path from 'path';
 import * as exec from '@actions/exec';
+import * as tc from '@actions/tool-cache';
+import semver from 'semver';
 
 import BaseDistribution from '../base-distribution.js';
 import {NodeInputs, INodeVersion, INodeVersionInfo} from '../base-models.js';
@@ -10,12 +12,26 @@ interface INodeRelease extends tc.IToolRelease {
   lts?: string;
 }
 
+const nodeVersionsManifestUrl =
+  'https://raw.githubusercontent.com/actions/node-versions/main/versions-manifest.json';
+const invalidManifestMessage =
+  'The manifest fetched is empty, truncated, or does not contain any valid tool release entries.';
+
+function isValidManifest(manifest: unknown): manifest is tc.IToolRelease[] {
+  return Array.isArray(manifest) && manifest.length > 0;
+}
+
 export default class OfficialBuilds extends BaseDistribution {
   constructor(nodeInfo: NodeInputs) {
     super(nodeInfo);
   }
 
   public async setupNodeJs() {
+    if (this.nodeInfo.forceMirror) {
+      await this.setupNodeJsFromMirror();
+      return;
+    }
+
     let manifest: tc.IToolRelease[] | undefined;
     let nodeJsVersions: INodeVersion[] | undefined;
     const osArch = this.translateArchToDistUrl(this.nodeInfo.arch);
@@ -43,12 +59,20 @@ export default class OfficialBuilds extends BaseDistribution {
 
     if (this.nodeInfo.checkLatest) {
       core.info('Attempt to resolve the latest version from manifest...');
-      const resolvedVersion = await this.resolveVersionFromManifest(
-        this.nodeInfo.versionSpec,
-        this.nodeInfo.stable,
-        osArch,
-        manifest
-      );
+      let resolvedVersion: string | undefined;
+      try {
+        manifest ??= await this.getManifest();
+        const info = await this.getInfoFromManifest(
+          this.nodeInfo.versionSpec,
+          this.nodeInfo.stable,
+          osArch,
+          manifest
+        );
+        resolvedVersion = info?.resolvedVersion;
+      } catch (error) {
+        core.info('Unable to resolve version from manifest...');
+        core.debug((error as Error).message);
+      }
       if (resolvedVersion) {
         this.nodeInfo.versionSpec = resolvedVersion;
         core.info(`Resolved as '${resolvedVersion}'`);
@@ -87,9 +111,7 @@ export default class OfficialBuilds extends BaseDistribution {
         downloadPath = await tc.downloadTool(
           versionInfo.downloadUrl,
           undefined,
-          this.nodeInfo.mirror && this.nodeInfo.mirrorToken
-            ? this.nodeInfo.mirrorToken
-            : this.nodeInfo.auth
+          this.nodeInfo.auth
         );
 
         if (downloadPath) {
@@ -123,7 +145,7 @@ export default class OfficialBuilds extends BaseDistribution {
     }
 
     if (!toolPath) {
-      toolPath = await this.downloadDirectlyFromNode();
+      toolPath = await this.downloadDirectlyFromNode(nodeJsVersions);
     }
 
     const installedDir = toolPath;
@@ -135,6 +157,77 @@ export default class OfficialBuilds extends BaseDistribution {
     await this.verifyNodeVersion(installedDir);
   }
 
+  // Resolves and downloads Node.js using only the mirror (or nodejs.org),
+  // never the GitHub-hosted actions/node-versions manifest or releases.
+  private async setupNodeJsFromMirror() {
+    const distUrl = this.getDistributionUrl(this.nodeInfo.mirror);
+    core.info(
+      `'force-mirror' is enabled. Skipping the actions/node-versions manifest and downloading from ${distUrl}`
+    );
+
+    let nodeJsVersions: INodeVersion[] | undefined;
+
+    if (this.isLtsAlias(this.nodeInfo.versionSpec)) {
+      core.info('Attempt to resolve LTS alias from mirror...');
+      nodeJsVersions = await this.getMirrorNodeJsVersions();
+      this.nodeInfo.versionSpec = this.resolveLtsAlias(
+        this.nodeInfo.versionSpec,
+        nodeJsVersions
+      );
+    }
+
+    if (
+      this.isLatestSyntax(this.nodeInfo.versionSpec) ||
+      this.nodeInfo.checkLatest
+    ) {
+      core.info('Attempt to resolve the latest version from mirror...');
+      nodeJsVersions ??= await this.getMirrorNodeJsVersions();
+      this.nodeInfo.versionSpec = (
+        await this.findVersionInDist(nodeJsVersions)
+      ).replace(/^v/, '');
+      core.info(`Resolved as '${this.nodeInfo.versionSpec}'`);
+    }
+
+    const cachedPath = this.findVersionInHostedToolCacheDirectory();
+    if (cachedPath) {
+      core.info(`Found in cache @ ${cachedPath}`);
+      this.addToolPath(cachedPath);
+      await this.verifyNodeVersion(cachedPath);
+      return;
+    }
+
+    core.info(
+      `Attempting to download ${this.nodeInfo.versionSpec} from ${distUrl}...`
+    );
+    const installedDir = await this.downloadDirectlyFromNode(
+      nodeJsVersions ?? (await this.getMirrorNodeJsVersions())
+    );
+    this.addToolPath(installedDir);
+    await this.verifyNodeVersion(installedDir);
+  }
+
+  // getNodeJsVersions() returns [] when index.json is missing (HTTP 404) or
+  // empty, which would surface later as a misleading "Unable to find Node
+  // version" error. In force-mirror mode the mirror is the only source, so
+  // fail with an error that points at the index URL instead.
+  private async getMirrorNodeJsVersions(): Promise<INodeVersion[]> {
+    const indexUrl = `${this.getDistributionUrl(this.nodeInfo.mirror)}/index.json`;
+
+    const nodeJsVersions = await this.getNodeJsVersions().catch(err => {
+      throw new Error(
+        `'force-mirror' could not fetch ${indexUrl}: ${(err as Error).message}`
+      );
+    });
+
+    if (!Array.isArray(nodeJsVersions) || nodeJsVersions.length === 0) {
+      throw new Error(
+        `'force-mirror' requires ${indexUrl}, but it was not found or contains no Node.js versions.`
+      );
+    }
+
+    return nodeJsVersions;
+  }
+
   protected addToolPath(toolPath: string) {
     if (this.osPlat != 'win32') {
       toolPath = path.join(toolPath, 'bin');
@@ -143,15 +236,30 @@ export default class OfficialBuilds extends BaseDistribution {
     core.addPath(toolPath);
   }
 
-  protected async downloadDirectlyFromNode() {
-    const nodeJsVersions = await this.getNodeJsVersions();
+  protected async downloadDirectlyFromNode(nodeJsVersions?: INodeVersion[]) {
+    nodeJsVersions ??= await this.getNodeJsVersions();
     const versions = this.filterVersions(nodeJsVersions);
     const evaluatedVersion = this.evaluateVersions(versions);
 
     if (!evaluatedVersion) {
-      throw new Error(
-        `Unable to find Node version '${this.nodeInfo.versionSpec}' for platform ${this.osPlat} and architecture ${this.nodeInfo.arch}.`
+      let message = `Unable to find Node version '${this.nodeInfo.versionSpec}' for platform ${this.osPlat} and architecture ${this.nodeInfo.arch}.`;
+      if (!this.nodeInfo.allowAlpha && this.findAlphaVersion(versions)) {
+        message += ` A matching alpha release is available; set 'allow-alpha: true' to use it.`;
+      }
+      throw new Error(message);
+    }
+
+    // The tool cache cannot match prereleases against a range such as `27`, so reuse a cached alpha here.
+    if (semver.prerelease(evaluatedVersion)) {
+      const cachedPath = tc.find(
+        'node',
+        evaluatedVersion,
+        this.translateArchToDistUrl(this.nodeInfo.arch)
       );
+      if (cachedPath) {
+        core.info(`Found in cache @ ${cachedPath}`);
+        return cachedPath;
+      }
     }
 
     const toolName = this.getNodejsDistInfo(evaluatedVersion);
@@ -173,16 +281,70 @@ export default class OfficialBuilds extends BaseDistribution {
   }
 
   protected evaluateVersions(versions: string[]): string {
-    let version = '';
-
     if (this.isLatestSyntax(this.nodeInfo.versionSpec)) {
       core.info(`getting latest node version...`);
-      return versions[0];
+
+      const stableVersion = versions.find(
+        potential => semver.prerelease(potential) === null
+      );
+
+      if (!stableVersion) {
+        throw new Error(
+          `Unable to find a stable Node version for '${this.nodeInfo.versionSpec}' on platform ${this.osPlat} and architecture ${this.nodeInfo.arch}.`
+        );
+      }
+
+      return stableVersion;
     }
 
-    version = super.evaluateVersions(versions);
+    const version = super.evaluateVersions(versions);
+    if (version || !this.nodeInfo.allowAlpha) {
+      return version;
+    }
 
-    return version;
+    // Only fall back to an alpha when no stable release matches the spec.
+    const alphaVersion = this.findAlphaVersion(versions);
+    if (alphaVersion) {
+      core.info(
+        `No stable release matches '${this.nodeInfo.versionSpec}', using ${alphaVersion}`
+      );
+    }
+
+    return alphaVersion;
+  }
+
+  // Alphas are matched by their release version, so `27.0.0` or `^27.0.0` select `27.0.0-alpha.*`.
+  // Ranges with explicit prerelease bounds are already handled by standard semver.
+  private findAlphaVersion(versions: string[]): string {
+    const {range} = this.validRange(this.nodeInfo.versionSpec);
+    if (!semver.validRange(range) || this.hasPrereleaseBound(range)) {
+      return '';
+    }
+
+    return (
+      versions.find(potential => {
+        const parsed = semver.parse(potential);
+        return (
+          parsed?.prerelease[0] === 'alpha' &&
+          semver.satisfies(
+            `${parsed.major}.${parsed.minor}.${parsed.patch}`,
+            range
+          )
+        );
+      }) ?? ''
+    );
+  }
+
+  private hasPrereleaseBound(range: string): boolean {
+    // semver desugars `27`, `^27.0.0`, etc. into an upper bound such as `<28.0.0-0`; ignore that synthetic `-0`.
+    return new semver.Range(range).set.some(comparators =>
+      comparators.some(({operator, semver: bound}) => {
+        const prerelease = bound.prerelease ?? [];
+        const isSyntheticUpperBound =
+          operator === '<' && prerelease.length === 1 && prerelease[0] === 0;
+        return prerelease.length > 0 && !isSyntheticUpperBound;
+      })
+    );
   }
 
   protected getDistributionUrl(mirror: string): string {
@@ -193,45 +355,75 @@ export default class OfficialBuilds extends BaseDistribution {
   private async getManifest(): Promise<tc.IToolRelease[]> {
     let lastError: Error | undefined;
     const maxAttempts = 3;
-    core.debug(`Getting manifest from actions/node-versions@main`);
+    core.debug('Getting manifest from actions/node-versions@main');
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const manifest = await tc.getManifestFromRepo(
           'actions',
           'node-versions',
-          this.nodeInfo.mirror && this.nodeInfo.mirrorToken
-            ? this.nodeInfo.mirrorToken
-            : this.nodeInfo.auth,
+          this.nodeInfo.auth,
           'main'
         );
-        if (Array.isArray(manifest) && manifest.length > 0) {
+        if (isValidManifest(manifest)) {
           return manifest;
         }
-        lastError = new Error(
-          `The manifest fetched is empty, truncated, or does not contain any valid tool release entries.`
-        );
-      } catch (err) {
-        lastError = err instanceof Error ? err : new Error(String(err));
+        lastError = new Error(invalidManifestMessage);
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error));
+        const status = (error as {statusCode?: number})?.statusCode;
+        if (status === 403 || status === 429) {
+          core.debug(
+            `GitHub API returned HTTP ${status}; trying raw manifest.`
+          );
+          break;
+        }
       }
       core.debug(
         `Attempt ${attempt}/${maxAttempts} to fetch the manifest failed: ${lastError.message}`
       );
       if (attempt < maxAttempts) {
-        core.info(`Retrying to fetch the manifest...`);
+        core.info('Retrying to fetch the manifest...');
         await new Promise(resolve =>
           setTimeout(resolve, 1000 * 2 ** (attempt - 1))
-        ); // Retry after a delay
+        );
       }
     }
-    throw new Error(
-      `Failed to fetch a valid manifest after ${maxAttempts} attempts. Last error: ${lastError?.message}`
-    );
+
+    core.debug(`GitHub API manifest fetch failed: ${lastError?.message}`);
+    core.debug(`Getting manifest from ${nodeVersionsManifestUrl}`);
+    try {
+      const {result} = await this.httpClient.getJson<tc.IToolRelease[]>(
+        nodeVersionsManifestUrl
+      );
+      if (!isValidManifest(result)) {
+        throw new Error(invalidManifestMessage);
+      }
+      return result;
+    } catch (error) {
+      const message = (error as Error).message;
+      throw new Error(
+        `Failed to fetch a valid manifest from the GitHub API and raw URL. API: ${lastError?.message}. Raw: ${message}`,
+        {cause: error}
+      );
+    }
   }
 
   private resolveLtsAliasFromManifest(
     versionSpec: string,
     stable: boolean,
     manifest: INodeRelease[]
+  ): string {
+    return this.resolveLtsAlias(
+      versionSpec,
+      manifest.filter(x => x.stable === stable)
+    );
+  }
+
+  // `releases` must be sorted from newest to oldest, as in both the
+  // actions/node-versions manifest and the Node.js dist index.json.
+  private resolveLtsAlias(
+    versionSpec: string,
+    releases: {version: string; lts?: string | false}[]
   ): string {
     const alias = versionSpec.split('lts/')[1]?.toLowerCase();
 
@@ -246,9 +438,9 @@ export default class OfficialBuilds extends BaseDistribution {
     // Supported formats are `lts/<alias>`, `lts/*`, and `lts/-n`. Where asterisk means highest possible LTS and -n means the nth-highest.
     const n = Number(alias);
     const aliases = Object.fromEntries(
-      manifest
-        .filter(x => x.lts && x.stable === stable)
-        .map(x => [x.lts!.toLowerCase(), x])
+      releases
+        .filter((x): x is typeof x & {lts: string} => !!x.lts)
+        .map(x => [x.lts.toLowerCase(), x])
         .reverse()
     );
     const numbered = Object.values(aliases);
@@ -265,31 +457,12 @@ export default class OfficialBuilds extends BaseDistribution {
       );
     }
 
+    const releaseVersion = release.version.replace(/^v/, '');
     core.debug(
-      `Found LTS release '${release.version}' for Node version '${versionSpec}'`
+      `Found LTS release '${releaseVersion}' for Node version '${versionSpec}'`
     );
 
-    return release.version.split('.')[0];
-  }
-
-  private async resolveVersionFromManifest(
-    versionSpec: string,
-    stable: boolean,
-    osArch: string,
-    manifest: tc.IToolRelease[] | undefined
-  ): Promise<string | undefined> {
-    try {
-      const info = await this.getInfoFromManifest(
-        versionSpec,
-        stable,
-        osArch,
-        manifest
-      );
-      return info?.resolvedVersion;
-    } catch (err) {
-      core.info('Unable to resolve version from manifest...');
-      core.debug((err as Error).message);
-    }
+    return releaseVersion.split('.')[0];
   }
 
   private async getInfoFromManifest(

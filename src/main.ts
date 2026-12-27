@@ -43,18 +43,29 @@ export async function run() {
       const auth = !token ? undefined : `token ${token}`;
       const mirror = core.getInput('mirror');
       const mirrorToken = core.getInput('mirror-token');
+      const forceMirror =
+        (core.getInput('force-mirror') || 'false').toUpperCase() === 'TRUE';
+      if (forceMirror && !mirror) {
+        core.info(
+          '`force-mirror` is enabled but `mirror` is not set. Node.js will be downloaded directly from https://nodejs.org.'
+        );
+      }
       const stable =
         (core.getInput('stable') || 'true').toUpperCase() === 'TRUE';
       const checkLatest =
         (core.getInput('check-latest') || 'false').toUpperCase() === 'TRUE';
+      const allowAlpha =
+        (core.getInput('allow-alpha') || 'false').toUpperCase() === 'TRUE';
       const nodejsInfo = {
         versionSpec: version,
         checkLatest,
+        allowAlpha,
         auth,
         stable,
         arch,
         mirror,
-        mirrorToken
+        mirrorToken,
+        forceMirror
       };
       const nodeDistribution = getNodejsDistribution(nodejsInfo);
       await nodeDistribution.setupNodeJs();
